@@ -15,7 +15,7 @@ The standalone CMake build and Makefile default to 11.0.
 
 
 A single-header **C99** implementation of the **rewrite-bridge passthrough link protocol v1** (contract
-revision 8), so that a game mod written in C or C++ (an SKSE or F4SE plugin, a ScriptHookV script, an Unreal
+revision 9), so that a game mod written in C or C++ (an SKSE or F4SE plugin, a ScriptHookV script, an Unreal
 or other native plugin) can be a **host** or a **guest** next to any other game or rewrite that speaks it.
 The protocol is defined by `docs/CONTRACT.md` in the rewrite-bridge repository; this library is one
 implementation of it. The Rust crate, [link-java](https://github.com/patodois/link-java), [link-cs](https://github.com/patodois/link-cs)
@@ -109,7 +109,7 @@ standing in for the game's frame loop. `examples/demo.c` is the longer one, the 
 | | |
 |---|---|
 | `rbl_link_host(&cfg, &link)`, `rbl_link_guest(&cfg, &link)` | Create one side. `rbl_config_init(&cfg, "My Game")` fills in the defaults (port 47800, heartbeat 250 ms, timeout 2000 ms); a `heartbeat_ms` or `timeout_ms` of 0 also means the default. |
-| `rbl_link_poll(link, events, cap)` | **Never blocks.** Does the handshake, reads both channels, sends heartbeats and at most 32 collision chunks, checks the watchdog, and writes what happened into **your** array of `rbl_event`. Returns the count. Call it every frame. |
+| `rbl_link_poll(link, events, cap)` | **Never blocks.** Does the handshake, reads both channels, sends heartbeats and at most `rbl_link_collision_burst(link)` collision chunks (32, 8 on a stock Linux; revision 9, below), checks the watchdog, and writes what happened into **your** array of `rbl_event`. Returns the count. Call it every frame. |
 | `rbl_link_send_camera`, `rbl_link_send_poses`, `rbl_link_send_collision`, `rbl_link_send_frame` | State datagrams. `send_collision` copies the triangles and queues the chunks (paced, a newer snapshot replaces the queued one); the others send at once. `send_camera` returns the `seq` a guest quotes in `rbl_frame.camera_seq`. `send_poses` keeps each entity's times in order (revision 8, below). |
 | `rbl_link_spawn`, `rbl_link_despawn`, `rbl_link_set_focus`, `rbl_link_announce_frames` | Control messages. |
 | `rbl_link_disconnect(link, reason)`, `rbl_link_close(link)` | `bye`, half-close, drain (CONTRACT 6.1). `disconnect` does not block; `close` may block for up to about 250 ms, so call it at shutdown. |
@@ -190,6 +190,17 @@ and a process that squats the control port before the host (the host's bind fail
 protect against processes running as the same user, or against an administrator; it authenticates the guest to the host
 only, and encrypts nothing. Contract section 6.2 has the full threat model and the recommended places for the file.
 On Windows the file has no mode bits: put it under `%LOCALAPPDATA%` and the per-user ACL of that directory does the work.
+
+## Contract revision 9
+
+Revision 9 (section 9.5) sizes the collision burst to the receive buffer: a poll sends at most
+`rbl_collision_burst(granted)` collision datagrams, `granted / 49152` from 1 to 32, where `granted` is what `getsockopt(SO_RCVBUF)`
+reports for the link's own UDP socket after the request for 4 MiB (8 if it cannot be read).
+`rbl_link_collision_burst(link)` returns the link's value, which is recomputed when a new session opens a new socket. A
+stock Linux grants 425984 (`net.core.rmem_max` 212992, reported twice), so the burst is 8 there; macOS and Windows grant
+the 4 MiB and keep 32. Before, the header divided by 12000 and kept 32 on a stock Linux, where 26 full chunks fill the
+buffer, so a 400-chunk snapshot never completed (`review_a_400_chunk_collision_snapshot_completes` failed there). Nothing
+on the wire changed.
 
 ## Contract revision 8
 

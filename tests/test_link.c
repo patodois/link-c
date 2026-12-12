@@ -2573,6 +2573,19 @@ TEST(review_a_400_chunk_collision_snapshot_completes) {
     pair_close(&p);
 }
 
+/* Revision 9 (contract section 9.5): the burst follows the receive buffer the system granted, a third of it at 16384 bytes a
+ * datagram, 1 to 32, and 8 when it cannot be read (0). */
+TEST(collision_burst_follows_the_granted_buffer) {
+    CHECK_EQ(rbl_collision_burst(0), 8);
+    CHECK_EQ(rbl_collision_burst(1), 1);
+    CHECK_EQ(rbl_collision_burst(49152), 1);
+    CHECK_EQ(rbl_collision_burst(212992), 4);  /* a stock Linux without the request */
+    CHECK_EQ(rbl_collision_burst(425984), 8);  /* a stock Linux with it: rmem_max 212992, reported twice */
+    CHECK_EQ(rbl_collision_burst(4u << 20), 32); /* macOS and Windows grant the 4 MiB */
+    CHECK_EQ(rbl_collision_burst(32u * 49152u - 1u), 31);
+    CHECK_EQ(rbl_collision_burst(UINT64_MAX), 32);
+}
+
 TEST(review_collision_chunks_are_paced_and_a_newer_snapshot_replaces_queued_ones) {
     Pair p;
     int ok, n;
@@ -2590,7 +2603,9 @@ TEST(review_collision_chunks_are_paced_and_a_newer_snapshot_replaces_queued_ones
     col_poll(p.host, &p.hc);
     s1 = stats_of(p.host);
     n = (int)(s1.datagrams_sent - s0.datagrams_sent);
-    CHECK(n >= 1 && n <= 33); /* one poll puts at most 32 collision datagrams (and maybe a heartbeat) on the wire */
+    /* one poll puts the link's collision burst (at most 32) on the wire, and maybe a heartbeat */
+    CHECK(rbl_link_collision_burst(p.host) >= 1 && rbl_link_collision_burst(p.host) <= RBL_COLLISION_PER_POLL);
+    CHECK(n >= (int)rbl_link_collision_burst(p.host) && n <= (int)rbl_link_collision_burst(p.host) + 1);
     /* a second snapshot while the first still waits: the first's chunks are dropped */
     CHECK_EQ(rbl_link_send_collision(p.host, one, 8.0f, big, 2 * RBL_MAX_TRIANGLES, &q2), RBL_OK);
     WAIT_UNTIL(5000, pair_pump(&p), p.gc.collisions > 0, ok);
@@ -3847,6 +3862,7 @@ int main(void) {
     RUN(pixel_file_seqlock_under_contention);
     RUN(late_old_udp_does_not_poison_the_new_channel);
     RUN(review_a_new_frame_channel_restarts_frame_numbers);
+    RUN(collision_burst_follows_the_granted_buffer);
     RUN(review_a_400_chunk_collision_snapshot_completes);
     RUN(review_collision_chunks_are_paced_and_a_newer_snapshot_replaces_queued_ones);
     RUN(send_collision_refuses_more_than_4096_chunks_before_allocating);

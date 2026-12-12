@@ -1,4 +1,4 @@
-/* rewrite_link.h - the rewrite-bridge passthrough link protocol v1 (contract revision 8), C99, single header.
+/* rewrite_link.h - the rewrite-bridge passthrough link protocol v1 (contract revision 9), C99, single header.
  *
  * https://github.com/patodois/link-c  -  MIT OR Apache-2.0
  *
@@ -152,7 +152,9 @@ extern "C" {
 #define RBL_MAX_ENTITIES   1024
 #define RBL_MIN_HEARTBEAT_MS 10
 #define RBL_MAX_HEARTBEAT_MS 10000
-#define RBL_COLLISION_PER_POLL 32
+#define RBL_COLLISION_PER_POLL 32 /* collision datagrams a poll sends at most; see rbl_collision_burst */
+#define RBL_COLLISION_BUFFER_PER_DATAGRAM 49152u /* revision 9: a third of the buffer at 16384 bytes a datagram */
+#define RBL_COLLISION_BURST_UNKNOWN 8u /* revision 9: the burst when the granted buffer cannot be read */
 #define RBL_RECV_BUFFER_BYTES (4 << 20)
 #define RBL_MAX_FRAME_DIM  16384u
 #define RBL_MAX_FRAME_PIXELS 67108864u /* 2^26 */
@@ -573,6 +575,15 @@ RBLDEF void rbl_link_close(rbl_link* link);
 RBLDEF rbl_role rbl_link_role(const rbl_link* link);
 RBLDEF uint16_t rbl_link_control_port(const rbl_link* link); /* host: the port actually bound */
 RBLDEF uint16_t rbl_link_udp_port(const rbl_link* link); /* the port of this session, or of the next one (revision 8) */
+/* Revision 9 (contract section 9.5): the collision datagrams one poll sends at most, from the receive buffer the system
+ * reports for this link's own UDP socket after the request for RBL_RECV_BUFFER_BYTES. It can change when a new session opens
+ * a new socket. */
+RBLDEF uint32_t rbl_link_collision_burst(const rbl_link* link);
+/* The rule itself: granted / 49152, at least 1, at most RBL_COLLISION_PER_POLL; RBL_COLLISION_BURST_UNKNOWN for a granted
+ * size of 0, which means it could not be read. The peer is on this machine and asks for the same buffer, so the size this
+ * side's socket was granted is the buffer the peer's datagrams arrive in. A stock Linux caps the request at
+ * net.core.rmem_max (212992) and reports twice that: 8. macOS and Windows grant the 4 MiB: 32. */
+RBLDEF uint32_t rbl_collision_burst(uint64_t granted);
 RBLDEF int rbl_link_is_connected(const rbl_link* link);
 /* Copies the peer's info; returns 0 if there is no session. */
 RBLDEF int rbl_link_peer(const rbl_link* link, rbl_peer_info* out);
@@ -1009,6 +1020,24 @@ static int rbli_local_port(rbli_sock s, uint16_t* port) {
     if (getsockname(s, (struct sockaddr*)&a, &n) != 0) return -1;
     *port = ntohs(a.sin_port);
     return 0;
+}
+
+RBLDEF uint32_t rbl_collision_burst(uint64_t granted) {
+    uint64_t fit;
+    if (granted == 0) return RBL_COLLISION_BURST_UNKNOWN;
+    fit = granted / RBL_COLLISION_BUFFER_PER_DATAGRAM;
+    if (fit < 1) return 1;
+    if (fit > RBL_COLLISION_PER_POLL) return RBL_COLLISION_PER_POLL;
+    return (uint32_t)fit;
+}
+
+/* Revision 9 (section 9.5): the collision burst of a socket, from the receive buffer the system reports for it. */
+static uint32_t rbli_udp_burst(rbli_sock s) {
+    int got = 0;
+    socklen_t gl = (socklen_t)sizeof got;
+    if (s == RBLI_BAD_SOCK || getsockopt(s, SOL_SOCKET, SO_RCVBUF, (char*)&got, &gl) != 0 || got <= 0)
+        return rbl_collision_burst(0);
+    return rbl_collision_burst((uint64_t)got);
 }
 
 /* UDP socket bound to 127.0.0.1:port, non-blocking, asking for a 4 MiB receive buffer. */
@@ -2211,7 +2240,7 @@ struct rbl_link {
 
     uint32_t seq, next_query;
     rbl_role focus;
-    uint32_t collision_burst; /* collision datagrams per poll: 32, fewer if the OS granted a small receive buffer */
+    uint32_t collision_burst; /* collision datagrams per poll, rbl_collision_burst of the udp socket's buffer (revision 9) */
 
     /* collision snapshot being sent: a copy of the caller's triangles, chunked as it goes out */
     rbl_triangle* cq_tris;
@@ -2606,6 +2635,7 @@ static void rbli_renew_udp(rbl_link* l) {
     l->udp = s;
     l->udp_port = port;
     l->udp_connected = 0;
+    l->collision_burst = rbli_udp_burst(s);
 }
 
 /* Ends the current connection, reporting it as lost (or as a failed handshake). */
@@ -3248,7 +3278,7 @@ static void rbli_poll_udp(rbl_link* l, uint64_t now) {
     }
 }
 
-/* Sends up to 32 queued collision chunks. */
+/* Sends up to l->collision_burst queued collision chunks (revision 9: 32, fewer for a small receive buffer). */
 static void rbli_pump_collision(rbl_link* l) {
     int i;
     for (i = 0; i < (int)l->collision_burst && l->cq_next < l->cq_chunks; i++) {
@@ -3412,20 +3442,7 @@ static int rbli_link_create(const rbl_config* cfg, rbl_role role, rbl_link** out
     l->heartbeat_ms = l->cfg.heartbeat_ms < RBL_MIN_HEARTBEAT_MS ? RBL_MIN_HEARTBEAT_MS
                       : l->cfg.heartbeat_ms > RBL_MAX_HEARTBEAT_MS ? RBL_MAX_HEARTBEAT_MS : l->cfg.heartbeat_ms;
     l->udp = rbli_udp_open(cfg->udp_port, &l->udp_port);
-    l->collision_burst = RBL_COLLISION_PER_POLL;
-    if (l->udp != RBLI_BAD_SOCK) {
-        /* The peer is on this machine and asked for the same buffer, so what this socket was granted is
-         * what its buffer will be. Linux caps the request at net.core.rmem_max and reports twice what it
-         * keeps; a 8 KiB datagram costs about 12 KB of that. The contract says "at most 32", so fewer is
-         * allowed: never burst more than the buffer holds. */
-        int got = 0;
-        socklen_t gl = (socklen_t)sizeof got;
-        if (getsockopt(l->udp, SOL_SOCKET, SO_RCVBUF, (char*)&got, &gl) == 0 && got > 0) {
-            uint32_t fit = (uint32_t)got / 12000u;
-            if (fit < 8) fit = 8;
-            if (fit < l->collision_burst) l->collision_burst = fit;
-        }
-    }
+    l->collision_burst = rbli_udp_burst(l->udp);
     if (l->udp != RBLI_BAD_SOCK && role == RBL_ROLE_HOST) {
         l->listener = rbli_tcp_listen(cfg->control_port, &l->control_port);
     } else {
@@ -3682,6 +3699,7 @@ RBLDEF void rbl_link_close(rbl_link* l) {
 RBLDEF rbl_role rbl_link_role(const rbl_link* l) { return l->role; }
 RBLDEF uint16_t rbl_link_control_port(const rbl_link* l) { return l->control_port; }
 RBLDEF uint16_t rbl_link_udp_port(const rbl_link* l) { return l->udp_port; }
+RBLDEF uint32_t rbl_link_collision_burst(const rbl_link* l) { return l->collision_burst; }
 RBLDEF int rbl_link_is_connected(const rbl_link* l) { return rbli_live(l); }
 RBLDEF int rbl_link_peer(const rbl_link* l, rbl_peer_info* out) {
     if (!rbli_live(l)) return 0;
